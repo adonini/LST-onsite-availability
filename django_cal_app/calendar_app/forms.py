@@ -66,7 +66,7 @@ class OnCallAssignmentForm(OnCallDatesForm):
 class AvailabilityForm(forms.ModelForm):
     class Meta:
         model = Availability
-        fields = ['name_person', 'start', 'end', 'place', 'notes', 'all_day']
+        fields = ['person', 'start', 'end', 'place', 'notes', 'all_day']
 
     def clean(self):
         cleaned_data = super().clean()

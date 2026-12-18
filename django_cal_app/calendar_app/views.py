@@ -3,12 +3,11 @@ from django.http import JsonResponse
 from django.contrib.auth.decorators import login_required
 from django.contrib.admin.views.decorators import staff_member_required
 import logging
-from .models import Availability, Places, Activity, ActivityAssignment, MagicSecondFloorRequest, OnCallAssignment, UserContact
+from .models import Availability, AvailabilityGroup, Places, Activity, ActivityAssignment, MagicSecondFloorRequest, OnCallAssignment, UserContact
 from .forms import MagicSecondFloorRequestForm, MagicSecondFloorRejectForm, ContactForm, OnCallAssignmentForm, OnCallDatesForm
 from django.contrib import messages
 from datetime import datetime, timedelta
 from django.contrib.auth import logout, get_user_model, login
-from django.contrib.auth.models import User
 from django.contrib.auth.views import LoginView
 from django.shortcuts import redirect
 from django.urls import reverse_lazy, reverse
@@ -322,8 +321,28 @@ class FirstLoginPasswordChangeView(FormView):
         del self.request.session["first_login_user_id"]
         return super().form_valid(form)
 
+def _can_write_availability(user):
+    return user.is_authenticated and user.is_active and not _is_lst_user(user)
+
+
+def _availability_targets(user):
+    users = get_user_model().objects
+    if not _can_write_availability(user):
+        return users.none()
+    return users.filter(is_active=True).filter(
+        Q(pk=user.pk) | Q(availability_groups__manager=user)
+    ).distinct()
+
+
+def _can_manage_availability(user, event):
+    if not _can_write_availability(user) or event.person_id is None:
+        return False
+    return event.person_id == user.pk or AvailabilityGroup.objects.filter(
+        manager=user, members=event.person_id,
+    ).exists()
+
+
 def calendar_view(request):
-    all_events = Availability.objects.all()
     places = Places.objects.all().order_by('name')
     magic_pending_count = 0
     if request.user.is_authenticated and request.user.is_staff:
@@ -332,7 +351,9 @@ def calendar_view(request):
         ).count()
 
     context = {
-        "events": all_events,
+        "availability_targets": _availability_targets(request.user).exclude(pk=request.user.pk)
+        .order_by("first_name", "last_name", "username"),
+        "can_create_availability": _can_write_availability(request.user),
         "places": places,
         "magic_pending_count": magic_pending_count,
     }
@@ -347,9 +368,24 @@ def add_event(request):
         return JsonResponse({'status': 'fail', 'message': 'Invalid request method'}, status=405)
 
     try:
-        logger.info(request.POST)
+        event_id = request.POST.get('id')
+        if event_id:
+            event = Availability.objects.filter(pk=event_id).first()
+            if event is None:
+                return JsonResponse({'status': 'error', 'message': 'Availability not found'}, status=404)
+            if not _can_manage_availability(request.user, event):
+                return JsonResponse({'status': 'forbidden', 'message': 'You cannot edit this availability'}, status=403)
+            if 'person' in request.POST and request.POST['person'] != str(event.person_id):
+                return JsonResponse({'status': 'error', 'message': 'The person cannot be changed'}, status=400)
+        else:
+            person_id = request.POST.get('person', '')
+            if not person_id.isascii() or not person_id.isdecimal() or len(person_id) > 19:
+                return JsonResponse({'status': 'error', 'message': 'Select a valid person'}, status=400)
+            person = _availability_targets(request.user).filter(pk=person_id).first()
+            if person is None:
+                return JsonResponse({'status': 'forbidden', 'message': 'You cannot create availability for this person'}, status=403)
+            event = Availability(person=person, created_by=request.user)
 
-        name_person = request.POST.get('name_person')
         full_day = request.POST.get('full_day') == 'on'
         place = request.POST.get('place')
         notes = request.POST.get('notes')
@@ -357,9 +393,9 @@ def add_event(request):
         if full_day:
             start_date = request.POST.get('start_date')
             end_date = request.POST.get('end_date')
-            start = datetime.strptime(start_date, '%Y-%m-%d').date()
+            start = datetime.strptime(start_date, '%Y-%m-%d')
             if end_date:
-                end = datetime.strptime(end_date, '%Y-%m-%d').date() + timedelta(days=1)
+                end = datetime.strptime(end_date, '%Y-%m-%d') + timedelta(days=1)
             else:
                 end = start + timedelta(days=1)
         else:
@@ -381,51 +417,29 @@ def add_event(request):
             else:
                 end = start
 
-        is_update = bool(request.POST.get('id'))
-
-        if not is_update:
-            logger.info('Creating the event')
-            event = Availability(
-                name_person=name_person,
-                start=start,
-                end=end,
-                all_day=full_day,
-                place=Places.objects.get(pk=place),
-                notes=notes,
-                created_by=request.user
-            )
+        if settings.USE_TZ:
+            start = timezone.make_aware(start, timezone.get_default_timezone())
+            end = timezone.make_aware(end, timezone.get_default_timezone())
+        event.start = start
+        event.end = end
+        event.all_day = full_day
+        event.place = Places.objects.get(pk=place)
+        event.notes = notes
+        if event_id:
+            event.save(update_fields=["start", "end", "all_day", "place", "notes"])
+            action = "updated"
         else:
-            logger.info('Updating the event')
-            event = Availability.objects.get(pk=request.POST.get('id'))
-            if event.created_by_id != request.user.id:
-             return JsonResponse(
-                 {'status': 'forbidden', 'message': 'You can only edit your own availability'},
-                 status=403
-             )
-            event.name_person = name_person
-            event.start = start
-            event.end = end
-            event.all_day = full_day
-            event.place = Places.objects.get(pk=place)
-            event.notes = notes
-
-        event.save()
-
-        event_info = f'Availability ID: {event.id}, Name: {event.name_person}, Start: {event.start}, End: {event.end}, All day: {event.all_day}, Place: {event.place}, Notes: {event.notes}'
-
-        if not is_update:
-            logger.info(f'Availability added by {request.user}: {event_info}')
-            return JsonResponse({'status': 'success', 'message': 'Availability added successfully!', 'id': event.id})
-        else:
-            logger.info(f'Availability updated by {request.user}: {event_info}')
-            return JsonResponse({'status': 'success', 'message': 'Availability updated successfully!', 'id': event.id})
+            event.save()
+            action = "added"
+        logger.info("Availability %s by %s: ID %s", action, request.user, event.pk)
+        return JsonResponse({'status': 'success', 'message': f'Availability {action} successfully!', 'id': event.id})
 
     except Exception as e:
         logger.error(f'Error adding/updating event: {e}')
         return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
 
 def all_events(request):
-    events = Availability.objects.all()
+    events = Availability.objects.select_related("person", "place")
     events_list = []
 
     # color map for places
@@ -442,56 +456,35 @@ def all_events(request):
     }
 
     for event in events:
-        place_color = color_map.get(event.place.name, '#000000')
+        place_name = event.place.name if event.place else ""
+        person_name = event.person_name
+        place_color = color_map.get(place_name, '#000000')
         events_list.append({
             'id': event.id,
-            'title': f"{event.name_person} - {event.place}",
-            'name_person': event.name_person,
+            'title': f"{person_name} - {place_name}",
+            'name_person': person_name,
             'start': event.start.isoformat(),
             'end': event.end.isoformat(),
             'allDay': event.all_day,
-            'place': event.place.name,
+            'place': place_name,
             'notes': event.notes,
             'color': place_color,
         })
     return JsonResponse(events_list, safe=False)
 
-def assign_users(request):
-    events = Availability.objects.all()
-    for event in events:
-        if not event.created_by:
-            try:
-                event.created_by = User.objects.get(first_name=event.name_person)
-                event.save()
-            except User.DoesNotExist:
-                logger.info(event.name_person)
-
 def event_details(request, event_id):
-    event = get_object_or_404(Availability, id=event_id)
-    event_data = {}
-    if event.all_day:
-        event_data = {
-            'id': event.pk,
-            'title': event.name_person,
-            'start': event.start.strftime("%Y-%m-%d"),
-            'end': event.end.strftime("%Y-%m-%d"),
-            'place': event.place.name,
-            'notes': event.notes,
-            'all_day': event.all_day,
-            'creator': event.created_by.username if event.created_by else None,
-        }
-    else:
-        event_data = {
-            'id': event.pk,
-            'title': event.name_person,
-            'start': event.start.strftime("%Y-%m-%d %H:%M"),
-            'end': event.end.strftime("%Y-%m-%d %H:%M"),
-            'place': event.place.name,
-            'notes': event.notes,
-            'all_day': event.all_day,
-            'creator': event.created_by.username if event.created_by else None,
-        }
-    return JsonResponse(event_data)
+    event = get_object_or_404(Availability.objects.select_related("person", "place"), id=event_id)
+    date_format = "%Y-%m-%d" if event.all_day else "%Y-%m-%d %H:%M"
+    return JsonResponse({
+        'id': event.pk,
+        'title': event.person_name,
+        'start': event.start.strftime(date_format),
+        'end': event.end.strftime(date_format),
+        'place': event.place.name if event.place else "",
+        'notes': event.notes,
+        'all_day': event.all_day,
+        'can_manage': _can_manage_availability(request.user, event),
+    })
 
 @login_required
 def remove_event(request):
@@ -513,14 +506,14 @@ def remove_event(request):
 
     try:
         event = get_object_or_404(Availability, id=event_id)
-        if event.created_by_id != request.user.id:
+        if not _can_manage_availability(request.user, event):
             return JsonResponse(
-                {'status': 'forbidden', 'message': 'You can only delete your own availability'},
+                {'status': 'forbidden', 'message': 'You cannot delete this availability'},
                 status=403
             )
 
         event_info = (
-            f'Availability ID: {event.id}, Name: {event.name_person}, '
+            f'Availability ID: {event.id}, Name: {event.person_name}, '
             f'Start: {event.start}, End: {event.end}, All day: {event.all_day}, '
             f'Place: {event.place}, Notes: {event.notes}'
         )

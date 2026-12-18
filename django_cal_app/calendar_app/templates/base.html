@@ -32,10 +32,17 @@
                     <div class="modal-body">
                         <form id="addEventFormAvailability">
                             {% csrf_token %}
+                            {% if can_create_availability %}
                             <div class="mb-3">
                                 <label for="name_person_availability" class="form-label">Person Name</label>
-                                <input type="text" class="form-control" id="name_person_availability" name="name_person" {% if user %}value="{{user.first_name}}"{% endif  %}  required>
+                                <select class="form-select" id="name_person_availability" name="person" required>
+                                    <option value="{{ user.pk }}" selected>{{ user.get_full_name|default:user.username }}</option>
+                                    {% for person in availability_targets %}
+                                        <option value="{{ person.pk }}">{{ person.get_full_name|default:person.username }}</option>
+                                    {% endfor %}
+                                </select>
                             </div>
+                            {% endif %}
                             <div class="mb-3 form-check">
                                 <input type="checkbox" class="form-check-input" id="full_day_availability" name="full_day" checked>
                                 <label class="form-check-label" for="full_day_availability">Full Day</label>
@@ -146,7 +153,7 @@
                             <input type="hidden" id="edit-event-id-availability" name="id" value="">
                             <div class="mb-3">
                                 <label for="edit-name_person-availability" class="form-label">Person Name</label>
-                                <input type="text" class="form-control" id="edit-name_person-availability" name="name_person" required>
+                                <input type="text" class="form-control" id="edit-name_person-availability" readonly>
                             </div>
                             <div class="mb-3 form-check">
                                 <input type="checkbox" class="form-check-input" id="edit-full_day-availability" name="full_day">
@@ -792,19 +799,8 @@
                                 $('#event-notes-availability').text(data.notes);
                                 $('#event-id-availability').val(info.event.id);
 
-                                {% if user.is_authenticated %}
-                                    const creator = "{{ user.username }}";
-                                    if(data.creator != null && creator == data.creator){
-                                        $('#edit-event-btn-availability').show();
-                                        $('#delete-event-btn-availability').show();
-                                    }else{
-                                        $('#edit-event-btn-availability').hide();
-                                        $('#delete-event-btn-availability').hide();
-                                    }
-                                {% else %}
-                                    $('#edit-event-btn-availability').hide();
-                                    $('#delete-event-btn-availability').hide();
-                                {% endif %}
+                                $('#edit-event-btn-availability, #delete-event-btn-availability')
+                                    .toggle(data.can_manage === true);
 
                                 $('#eventDetailsModalAvailability').modal('show');
 

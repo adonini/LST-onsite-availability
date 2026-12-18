@@ -4,7 +4,7 @@ from django.contrib.auth.admin import UserAdmin
 from django.contrib.auth.forms import UserChangeForm, UserCreationForm
 from django.contrib.auth.models import User
 from django.core.validators import RegexValidator
-from .models import Activity, Places, Availability, MagicSecondFloorRequest, UserContact, OnCallAssignment
+from .models import Activity, Places, Availability, AvailabilityGroup, MagicSecondFloorRequest, UserContact, OnCallAssignment
 
 
 phone_field = forms.CharField(
@@ -59,7 +59,36 @@ class UserWithPhoneAdmin(UserAdmin):
 # Register your models here.
 admin.site.register(Activity)
 admin.site.register(Places)
-admin.site.register(Availability)
+
+
+@admin.register(AvailabilityGroup)
+class AvailabilityGroupAdmin(admin.ModelAdmin):
+    list_display = ("name", "manager")
+    search_fields = ("name", "manager__username")
+    autocomplete_fields = ("manager",)
+    filter_horizontal = ("members",)
+
+
+@admin.register(Availability)
+class AvailabilityAdmin(admin.ModelAdmin):
+    list_display = ("person_name", "start", "end", "place", "created_by", "created_at")
+    list_select_related = ("person", "place", "created_by")
+    list_filter = (("person", admin.EmptyFieldListFilter), "place")
+    search_fields = ("name_person", "person__username", "person__first_name", "person__last_name")
+    autocomplete_fields = ("person",)
+    fields = ("person", "name_person", "start", "end", "all_day", "place", "notes", "created_by", "created_at")
+    readonly_fields = ("name_person", "created_by", "created_at")
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        if "person" in form.base_fields and (obj is None or obj.person_id is not None):
+            form.base_fields["person"].required = True
+        return form
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
 
 
 @admin.register(UserContact)

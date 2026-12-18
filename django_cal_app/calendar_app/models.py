@@ -9,18 +9,44 @@ class Places(models.Model):
         return self.name
 
 
+class AvailabilityGroup(models.Model):
+    name = models.CharField(max_length=100, unique=True)
+    manager = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="managed_availability_groups"
+    )
+    members = models.ManyToManyField(
+        settings.AUTH_USER_MODEL, blank=True, related_name="availability_groups"
+    )
+
+    def __str__(self):
+        return self.name
+
+
 class Availability(models.Model):
-    name_person = models.CharField(max_length=100)
+    name_person = models.CharField(max_length=100, blank=True)
+    person = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+        null=True, blank=True, related_name="availabilities",
+    )
     start = models.DateTimeField()
     end = models.DateTimeField()
     all_day = models.BooleanField(default=False)
     place = models.ForeignKey(Places, on_delete=models.SET_NULL, null=True, related_name='place')
     notes = models.TextField(null=True, blank=True)
-    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='created_availability')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, related_name="created_availability"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
     deleted_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='deleted_availability')
 
+    @property
+    def person_name(self):
+        if self.person_id is None:
+            return self.name_person
+        return self.person.get_full_name() or self.person.get_username()
+
     def __str__(self):
-        return self.name_person
+        return self.person_name
     
 class Activity(models.Model):
     name_activity = models.CharField(max_length=200)

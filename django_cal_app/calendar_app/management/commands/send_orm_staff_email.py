@@ -29,6 +29,8 @@ def parse_json_date(value):
 
 
 def get_availability_display_name(availability):
+    if availability.person_id is not None:
+        return availability.person_name
     if availability.created_by:
         full_name = (
             f"{availability.created_by.first_name} {availability.created_by.last_name}"
@@ -61,7 +63,7 @@ def get_today_availabilities(report_date):
     nighttime_staff = []
 
     availabilities = (
-        Availability.objects.select_related("place", "created_by")
+        Availability.objects.select_related("place", "person", "created_by")
         .filter(
             start__date__lte=report_date,
             end__date__gte=report_date+timedelta(days=1),

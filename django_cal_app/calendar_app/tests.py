@@ -4,6 +4,7 @@ import json
 from django.core import mail
 from django.contrib.auth.models import User
 from django.contrib.auth.models import Group
+from django.db.models import ProtectedError
 from django.test import Client, TestCase
 from django.test import override_settings
 from django.urls import reverse
@@ -11,7 +12,139 @@ from django.utils import timezone
 
 from calendar_app.management.commands.send_orm_staff_email import send_email
 
-from .models import Activity, Availability, MagicSecondFloorRequest, Places, OnCallAssignment, UserContact
+from .models import Activity, Availability, AvailabilityGroup, MagicSecondFloorRequest, Places, OnCallAssignment, UserContact
+
+
+class AvailabilityGroupTests(TestCase):
+    def setUp(self):
+        self.manager = User.objects.create_user(username="manager")
+        self.other_manager = User.objects.create_user(username="other_manager")
+        self.member = User.objects.create_user(username="member", first_name="Ada", last_name="Lovelace")
+        self.outsider = User.objects.create_superuser(username="outsider")
+        self.inactive = User.objects.create_user(username="inactive", is_active=False)
+        self.group = AvailabilityGroup.objects.create(name="First group", manager=self.manager)
+        self.group.members.add(self.member, self.inactive)
+        second = AvailabilityGroup.objects.create(name="Second group", manager=self.other_manager)
+        second.members.add(self.member)
+        third = AvailabilityGroup.objects.create(name="Third group", manager=self.manager)
+        third.members.add(self.member, self.other_manager)
+        self.place = Places.objects.create(name="ORM Day")
+        self.payload = {
+            "full_day": "on", "start_date": "2026-12-17", "place": self.place.pk,
+        }
+
+    def create_for(self, actor, person):
+        self.client.force_login(actor)
+        return self.client.post(reverse("add_event"), {**self.payload, "person": person.pk})
+
+    def test_selector_uses_self_and_active_members_once(self):
+        self.client.force_login(self.manager)
+        page = self.client.get(reverse("calendar"))
+        self.assertContains(page, f'<option value="{self.manager.pk}" selected>manager</option>', html=True)
+        self.assertContains(page, f'<option value="{self.member.pk}">Ada Lovelace</option>', count=1, html=True)
+        self.assertContains(page, f'<option value="{self.other_manager.pk}">other_manager</option>', html=True)
+        self.assertNotContains(page, f'<option value="{self.outsider.pk}">outsider</option>', html=True)
+        self.assertNotContains(page, f'<option value="{self.inactive.pk}">inactive</option>', html=True)
+
+    def test_create_permissions_and_audit(self):
+        self.assertEqual(self.create_for(self.manager, self.outsider).status_code, 403)
+        self.assertEqual(self.create_for(self.manager, self.inactive).status_code, 403)
+        self.assertEqual(self.create_for(self.outsider, self.member).status_code, 403)
+        self.assertEqual(self.create_for(self.outsider, self.outsider).status_code, 200)
+        self.assertEqual(self.create_for(self.member, self.member).status_code, 200)
+        response = self.create_for(self.manager, self.member)
+        self.assertEqual(response.status_code, 200, response.content)
+        entry = Availability.objects.get(pk=response.json()["id"])
+        self.assertEqual(entry.person, self.member)
+        self.assertEqual(entry.created_by, self.manager)
+        self.assertIsNotNone(entry.created_at)
+
+    def test_current_managers_and_owner_can_edit_and_delete(self):
+        entry = Availability.objects.get(pk=self.create_for(self.manager, self.member).json()["id"])
+        detail = reverse("event_details", args=[entry.pk])
+        update = {**self.payload, "id": entry.pk}
+        for actor in (self.other_manager, self.member, self.manager):
+            with self.subTest(actor=actor):
+                self.client.force_login(actor)
+                self.assertTrue(self.client.get(detail).json()["can_manage"])
+                response = self.client.post(reverse("add_event"), {**update, "notes": actor.username})
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertEqual(self.client.post(reverse("add_event"), {
+                    **update, "person": self.other_manager.pk,
+                }).status_code, 400)
+        saved = Availability.objects.get(pk=entry.pk)
+        self.assertEqual(saved.person, self.member)
+        self.assertEqual(saved.created_by, self.manager)
+        self.assertEqual(saved.created_at, entry.created_at)
+        for group in self.manager.managed_availability_groups.all():
+            group.members.remove(self.member)
+        for actor in (self.manager, self.outsider):
+            self.client.force_login(actor)
+            self.assertFalse(self.client.get(detail).json()["can_manage"])
+            self.assertEqual(self.client.post(reverse("add_event"), update).status_code, 403)
+            self.assertEqual(self.client.post(reverse("remove_event"), {"id": entry.pk}).status_code, 403)
+        self.client.force_login(self.other_manager)
+        self.assertEqual(self.client.post(reverse("remove_event"), {"id": entry.pk}).status_code, 200)
+        self.assertFalse(Availability.objects.filter(pk=entry.pk).exists())
+        own_entry_id = self.create_for(self.member, self.member).json()["id"]
+        self.assertEqual(self.client.post(reverse("remove_event"), {"id": own_entry_id}).status_code, 200)
+
+    def test_public_calendar_legacy_name_and_private_audit(self):
+        entry_id = self.create_for(self.manager, self.member).json()["id"]
+        legacy = Availability.objects.create(
+            name_person="Historical name", start=timezone.now(), end=timezone.now(), created_by=self.manager,
+        )
+        self.assertFalse(self.client.get(reverse("event_details", args=[legacy.pk])).json()["can_manage"])
+        self.client.logout()
+        details = self.client.get(reverse("event_details", args=[entry_id])).json()
+        self.assertFalse(details["can_manage"])
+        self.assertEqual(details["title"], "Ada Lovelace")
+        events = {event["id"]: event for event in self.client.get(reverse("all_events")).json()}
+        self.assertEqual(events[legacy.pk]["name_person"], "Historical name")
+        for data in (details, events[entry_id]):
+            self.assertTrue({"creator", "created_by", "created_at"}.isdisjoint(data))
+
+    def test_admin_can_link_legacy_and_captures_creation_on_add(self):
+        self.client.force_login(self.outsider)
+        legacy = Availability.objects.create(
+            name_person="Historical name", start=timezone.now(), end=timezone.now(), created_by=self.manager,
+        )
+        form_data = {
+            "person": self.member.pk, "start_0": "2026-12-17", "start_1": "09:00",
+            "end_0": "2026-12-17", "end_1": "17:00", "place": self.place.pk,
+            "created_by": self.member.pk, "_save": "Save",
+        }
+        response = self.client.post(reverse("admin:calendar_app_availability_change", args=[legacy.pk]), form_data)
+        self.assertEqual(response.status_code, 302)
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.person, self.member)
+        self.assertEqual(legacy.name_person, "Historical name")
+        self.assertEqual(legacy.created_by, self.manager)
+        response = self.client.post(reverse("admin:calendar_app_availability_add"), form_data)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Availability.objects.exclude(pk=legacy.pk).get().created_by, self.outsider)
+
+    def test_admin_can_create_group_and_referenced_accounts_can_be_deactivated(self):
+        self.client.force_login(self.outsider)
+        response = self.client.post(reverse("admin:calendar_app_availabilitygroup_add"), {
+            "name": "Admin-managed group", "manager": self.other_manager.pk,
+            "members": [self.manager.pk, self.member.pk], "_save": "Save",
+        })
+        self.assertEqual(response.status_code, 302)
+        group = AvailabilityGroup.objects.get(name="Admin-managed group")
+        self.assertEqual(group.manager, self.other_manager)
+        self.assertCountEqual(group.members.all(), [self.manager, self.member])
+
+        entry_id = self.create_for(self.manager, self.member).json()["id"]
+        for user in (self.manager, self.member):
+            with self.subTest(user=user):
+                with self.assertRaises(ProtectedError):
+                    user.delete()
+                user.is_active = False
+                user.save(update_fields=["is_active"])
+        entry = Availability.objects.select_related("person", "created_by").get(pk=entry_id)
+        self.assertFalse(entry.person.is_active)
+        self.assertFalse(entry.created_by.is_active)
 
 
 class UserAdminPhoneTests(TestCase):
